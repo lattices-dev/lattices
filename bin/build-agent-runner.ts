@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 const destination = process.argv[2];
@@ -11,6 +11,9 @@ execFileSync(process.execPath, ["install", "--frozen-lockfile", "--ignore-script
 execFileSync(process.execPath, ["build", "--target=bun", "bin/agent-runner.mjs", "--outfile", output], {
   cwd, stdio: "inherit",
 });
+const adapterLicense = readFileSync(resolve(cwd, "node_modules/@openscout/agent-sessions/LICENSE"), "utf8");
+writeFileSync(resolve(dirname(output), "agent-runner.LICENSE.txt"),
+  "Includes @openscout/agent-sessions, modified to preserve configured Scout MCP transports.\n" + adapterLicense);
 const probe = execFileSync(process.execPath, [output], {
   cwd: dirname(output),
   env: { ...process.env, BUN_INSTALL_AUTO: "disable" },
