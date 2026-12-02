@@ -122,6 +122,7 @@ if [ -f "$ASSISTANT_KNOWLEDGE" ]; then
 fi
 
 bun "$ROOT/bin/build-companion-installer.ts" "$BUNDLE/Contents/Resources/companion-installer.js"
+bun "$ROOT/bin/build-agent-runner.ts" "$BUNDLE/Contents/Resources/agent-runner.mjs"
 
 # Helper apps (Voice) go in Contents/Helpers, built by their products' own
 # packaging scripts. See bin/embedded-helpers.ts.

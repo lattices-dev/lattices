@@ -558,6 +558,7 @@ function syncBundleResources(): void {
   mkdirSync(resourcesDir, { recursive: true });
   rmSync(resolve(binaryDir, "CompanionInstaller"), { force: true });
   execFileSync(process.execPath, [resolve(cliRoot, "bin/build-companion-installer.ts"), resolve(resourcesDir, "companion-installer.js")], { stdio: "inherit" });
+  execFileSync(process.execPath, [resolve(cliRoot, "bin/build-agent-runner.ts"), resolve(resourcesDir, "agent-runner.mjs")], { stdio: "inherit" });
   if (existsSync(iconPath)) {
     execFileSync("cp", [iconPath, resolve(resourcesDir, "AppIcon.icns")]);
   }

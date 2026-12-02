@@ -5,11 +5,14 @@
     "": {
       "name": "@openscout/agent-runner",
       "dependencies": {
-        "@openscout/agent-sessions": "0.2.64",
+        "@openscout/agent-sessions": "0.2.78",
       },
     },
   },
+  "patchedDependencies": {
+    "@openscout/agent-sessions@0.2.78": "patches/@openscout%2Fagent-sessions@0.2.78.patch",
+  },
   "packages": {
-    "@openscout/agent-sessions": ["@openscout/agent-sessions@0.2.64", "", {}, "sha512-ZnrGDvyT+yMMcgd8Y+JEA1psrFA2yGTor4YaVnZ0lLCT9bkpTafFesd5sm41iZcN/1uhUVc6x1yyGt2ND5NKog=="],
+    "@openscout/agent-sessions": ["@openscout/agent-sessions@0.2.78", "", {}, "sha512-XoMo62rqd8nV3LruQIljkfCbdj3nHDzpdlJGCAX3tYa9Hpo6oXDs3l2i/lV+8Owge+dnCKuDYXamihaRqcB5Hg=="],
   }
 }

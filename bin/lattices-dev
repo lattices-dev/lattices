@@ -300,6 +300,7 @@ cmd_build() {
     rm -rf "$BUNDLE"
     mkdir -p "$(dirname "$BUNDLE_BIN")" "$RESOURCES_DIR"
     cp "$BINARY" "$BUNDLE_BIN"
+    bun "$ROOT/bin/build-agent-runner.ts" "$RESOURCES_DIR/agent-runner.mjs"
     if [ -f "$ICON" ]; then
         cp "$ICON" "$RESOURCES_DIR/AppIcon.icns"
     fi

@@ -1,0 +1,40 @@
+diff --git a/src/local/transports/codex-app-server.ts b/src/local/transports/codex-app-server.ts
+index 765a3d74b6b49a955fbd7b7f4d08d9d6d9ab6ed0..1040fb28021bb055bf7406a347d2aed4d17b2234 100644
+--- a/src/local/transports/codex-app-server.ts
++++ b/src/local/transports/codex-app-server.ts
+@@ -1,6 +1,7 @@
+-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
++import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+ import { appendFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+ import { join } from "node:path";
++import { promisify } from "node:util";
+ 
+ import { buildScoutMcpCodexLaunchArgs } from "../../codex-launch-config.js";
+ import { resolveCodexExecutable } from "../../codex-executable.js";
+@@ -957,15 +958,21 @@ export class CodexAppServerTransport {
+       throw failure;
+     }
+ 
+-    const codexExecutable = resolveCodexExecutable();
+     const launchArgs = normalizeCodexAppServerLaunchArgs(this.options.launchArgs);
+     const env = this.options.processEnv ?? mergeEnvironmentOverrides(process.env, this.options.env);
++    const codexExecutable = resolveCodexExecutable(env);
++    const cwd = this.options.cwd;
++    // Codex merges dotted overrides with the configured server. Injecting
++    // stdio keys into an existing HTTP transport makes the whole config invalid.
++    const hasScout = await promisify(execFile)(codexExecutable, ["mcp", "get", "scout", "--json"], {
++      cwd, env, timeout: 5_000,
++    }).then(() => true, (error) => {
++      if (error.stderr?.includes("No MCP server named 'scout' found")) return false;
++      throw new Error("Codex could not read its Scout MCP configuration.", { cause: error });
++    });
+     const child = spawn(codexExecutable, [
+       "app-server",
+-      ...buildScoutMcpCodexLaunchArgs({
+-        currentDirectory: this.options.cwd,
+-        env,
+-      }),
++      ...(hasScout ? [] : buildScoutMcpCodexLaunchArgs({ currentDirectory: cwd, env })),
+       ...launchArgs,
+     ], {
+       cwd: this.options.cwd,

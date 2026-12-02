@@ -1,6 +1,6 @@
 {
   "name": "@lattices/lattices",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "description": "Find any project's windows. Put them in place, for you or your agent. A window manager for macOS and Linux that knows about projects, with a CLI and a local API.",
   "homepage": "https://lattices.dev",
   "bugs": {
@@ -97,6 +97,11 @@
     "packages/npm/sdk/cua.mjs",
     "packages/npm/sdk/cua.d.ts",
     "packages/npm/sdk/cua.d.mts",
+    "packages/npm/agent-runner/bin",
+    "packages/npm/agent-runner/src",
+    "packages/npm/agent-runner/package.json",
+    "packages/npm/agent-runner/bun.lock",
+    "packages/npm/agent-runner/patches",
     "apps/mac/Info.plist",
     "apps/mac/Lattices.app",
     "apps/mac/Lattices.entitlements",

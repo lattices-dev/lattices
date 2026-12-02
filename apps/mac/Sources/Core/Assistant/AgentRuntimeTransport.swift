@@ -437,6 +437,9 @@ final class AgentRuntimeTransport {
     }
 
     private var runnerScriptURL: URL? {
+        if let bundled = Bundle.main.url(forResource: "agent-runner", withExtension: "mjs") {
+            return bundled
+        }
         let candidates: [String] = {
             var list: [String] = []
             if let root = LatticesRuntime.cliRoot {
@@ -462,9 +465,7 @@ final class AgentRuntimeTransport {
         let proc = Process()
         proc.executableURL = bunURL
         proc.arguments = [runnerScriptURL.path]
-        proc.currentDirectoryURL = runnerScriptURL
-            .deletingLastPathComponent() // bin/
-            .deletingLastPathComponent() // agent-runner/
+        proc.currentDirectoryURL = runnerScriptURL.deletingLastPathComponent()
 
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = Self.enrichedPath

@@ -34,6 +34,9 @@
     "bun": ">=1.3.0"
   },
   "dependencies": {
-    "@openscout/agent-sessions": "0.2.64"
+    "@openscout/agent-sessions": "0.2.78"
+  },
+  "patchedDependencies": {
+    "@openscout/agent-sessions@0.2.78": "patches/@openscout%2Fagent-sessions@0.2.78.patch"
   }
 }
