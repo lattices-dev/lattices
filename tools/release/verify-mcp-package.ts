@@ -2,7 +2,7 @@
 /** Smoke the actual npm payload without a checkout, personal profiles, or an app. */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadToolsets } from "../../bin/mcp/registry.ts";
@@ -22,6 +22,13 @@ try {
   }
   execFileSync("tar", ["-xzf", archive, "-C", scratch]);
   const payload = join(scratch, "package");
+  const appPath = "apps/mac/Lattices.app";
+  if (existsSync(join(root, appPath)) || existsSync(join(payload, appPath))) {
+    execFileSync("python3", [
+      join(root, "tools/release/verify-agent-runner.py"),
+      join(payload, appPath, "Contents/Resources/agent-runner.mjs"),
+    ], { stdio: "inherit", timeout: 45_000 });
+  }
   const fixtureHome = join(scratch, "home");
   const chromeSource = join(fixtureHome, "chrome-source");
   mkdirSync(chromeSource, { recursive: true });

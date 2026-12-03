@@ -231,6 +231,11 @@ jobs:
       - name: Test release profile before packaging
         run: bun run test:app:release
 
+      - name: Install Codex CLI for the bundled assistant test
+        run: |
+          npm install --prefix "$RUNNER_TEMP/assistant-tools" --no-save @openai/codex@0.172.0
+          echo "LATTICES_VERIFY_CODEX=$RUNNER_TEMP/assistant-tools/node_modules/.bin/codex" >> "$GITHUB_ENV"
+
       - name: Build DMG
         shell: bash
         run: |

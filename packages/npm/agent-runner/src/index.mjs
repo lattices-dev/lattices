@@ -44,9 +44,19 @@ export function describeCatalog(env = process.env) {
 }
 
 export class AgentRunner {
-  constructor({ env = process.env } = {}) {
+  constructor({ env = process.env, onAdapterError } = {}) {
     this.env = env;
-    this.registry = new agentSessions.SessionRegistry({ adapters: adapterFactories() });
+    const adapters = adapterFactories();
+    if (onAdapterError) {
+      for (const [id, create] of Object.entries(adapters)) {
+        adapters[id] = (config) => {
+          const adapter = create(config);
+          adapter.on("error", (error) => onAdapterError(config.sessionId, error));
+          return adapter;
+        };
+      }
+    }
+    this.registry = new agentSessions.SessionRegistry({ adapters });
     this.listeners = new Set();
     this.registry.onEvent((sequenced) => {
       for (const listener of this.listeners) listener(sequenced);

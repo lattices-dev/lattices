@@ -126,23 +126,29 @@ final class AgentRuntimeTransport {
     /// Only text blocks reach the transcript; reasoning must never leak into it.
     private var blockTypes: [String: String] = [:]
     private var accumulatedText = ""
-    /// Last adapter/process error seen on stderr or session:update status=error.
+    /// Last error status reported by the active session.
     private var lastAdapterError: String?
     private var turnContinuation: CheckedContinuation<AgentRuntimeReply, Error>?
+    private var askInProgress = false
+    private var turnToken = UUID()
     private var turnTimeoutWork: DispatchWorkItem?
     private var onTextDelta: ((String) -> Void)?
     private var onTool: ((String) -> Void)?
 
-    private init() {}
+    private let runnerOverride: URL?
+
+    init(runnerScriptURL: URL? = nil) {
+        runnerOverride = runnerScriptURL
+    }
 
     // MARK: - Public
 
-    /// Whether Bun + runner script exist and at least one non-echo harness (or echo) is available.
+    /// Production inference requires an installed harness. Echo is a protocol test fixture.
     func isAvailable() async -> Bool {
         guard bunURL != nil, runnerScriptURL != nil else { return false }
         do {
             let harnesses = try await catalog()
-            return harnesses.contains(where: \.available)
+            return harnesses.contains { $0.available && $0.id != "echo" }
         } catch {
             return false
         }
@@ -165,27 +171,12 @@ final class AgentRuntimeTransport {
 
     /// Pick the best available harness (user preference, then defaults, then any).
     func resolveHarness(preferred: String? = nil) async throws -> AgentRuntimeHarness {
-        let harnesses = try await catalog()
-        let available = harnesses.filter(\.available)
-        guard !available.isEmpty else {
+        guard let first = try await orderedAvailableHarnesses(preferred: preferred).first else {
             throw AgentRuntimeTransportError.notAvailable(
                 "No local agent runtime is installed (claude, codex, pi, or opencode)."
             )
         }
-        if let preferred,
-           let match = available.first(where: { $0.id == preferred }) {
-            return match
-        }
-        for id in Self.defaultHarnessPreference {
-            if let match = available.first(where: { $0.id == id }) {
-                return match
-            }
-        }
-        // Last resort: echo (dev) if somehow only that is available.
-        if let echo = available.first(where: { $0.id == "echo" }) {
-            return echo
-        }
-        return available[0]
+        return first
     }
 
     /// Run one chat turn. Streams text deltas via `onDelta`.
@@ -204,6 +195,15 @@ final class AgentRuntimeTransport {
         onTool: ((String) -> Void)? = nil,
         timeoutSeconds: TimeInterval = AgentRuntimeTransport.defaultTurnTimeoutSeconds
     ) async throws -> AgentRuntimeReply {
+        let admitted = lock.withLock {
+            guard !askInProgress else { return false }
+            askInProgress = true
+            return true
+        }
+        guard admitted else {
+            throw AgentRuntimeTransportError.turnFailed("A turn is already in flight.")
+        }
+        defer { lock.withLock { askInProgress = false } }
         let candidates = try await orderedAvailableHarnesses(preferred: preferredHarness)
         guard !candidates.isEmpty else {
             throw AgentRuntimeTransportError.notAvailable(
@@ -295,23 +295,23 @@ final class AgentRuntimeTransport {
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<AgentRuntimeReply, Error>) in
             lock.lock()
-            if turnContinuation != nil {
+            guard let sessionID = activeSessionID else {
                 lock.unlock()
-                cont.resume(throwing: AgentRuntimeTransportError.turnFailed("A turn is already in flight."))
+                cont.resume(throwing: AgentRuntimeTransportError.turnFailed("Agent session closed before the prompt."))
                 return
             }
+            let token = UUID()
+            turnToken = token
             turnContinuation = cont
             accumulatedText = ""
             blockTypes.removeAll()
             lastAdapterError = nil
             self.onTextDelta = onDelta
             self.onTool = onTool
-            lock.unlock()
 
             let timeout = DispatchWorkItem { [weak self] in
-                self?.failTurn(AgentRuntimeTransportError.timeout)
+                self?.failTurn(AgentRuntimeTransportError.timeout, token: token)
             }
-            lock.lock()
             turnTimeoutWork = timeout
             lock.unlock()
             DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
@@ -320,11 +320,11 @@ final class AgentRuntimeTransport {
                 do {
                     _ = try await self.request([
                         "op": "prompt",
-                        "sessionId": self.activeSessionID ?? "lattices-assistant",
+                        "sessionId": sessionID,
                         "text": outgoing,
                     ])
                 } catch {
-                    self.failTurn(error)
+                    self.failTurn(error, token: token)
                 }
             }
         }
@@ -340,6 +340,11 @@ final class AgentRuntimeTransport {
 
     func shutdown() {
         lock.lock()
+        guard let proc = process else {
+            lock.unlock()
+            return
+        }
+        let handle = stdinHandle
         let cont = turnContinuation
         turnContinuation = nil
         turnTimeoutWork?.cancel()
@@ -347,15 +352,15 @@ final class AgentRuntimeTransport {
         lock.unlock()
         cont?.resume(throwing: CancellationError())
 
-        if let handle = stdinHandle {
+        if let handle {
             let line = (try? JSONSerialization.data(withJSONObject: ["op": "shutdown", "id": 0]))
                 .flatMap { String(data: $0, encoding: .utf8) }
             if let line {
                 try? handle.write(contentsOf: Data((line + "\n").utf8))
             }
         }
-        process?.terminate()
-        teardownProcess()
+        if proc.isRunning { proc.terminate() }
+        teardownProcess(proc)
     }
 
     /// Wraps the user's text with whatever the session has not seen yet: the
@@ -400,14 +405,13 @@ final class AgentRuntimeTransport {
         lock.unlock()
         if same { return }
 
-        // Drop prior session id; start fresh for harness / prompt changes.
-        lock.lock()
-        if activeLaunchKey != launch.key { activeModel = nil }
-        activeSessionID = nil
-        activeHarness = nil
-        lock.unlock()
-
         let sessionID = "lattices-assistant-\(UUID().uuidString.prefix(8).lowercased())"
+        // Adapters can publish session:update before acknowledging start.
+        lock.withLock {
+            activeSessionID = sessionID
+            activeHarness = nil
+            activeModel = nil
+        }
         var start: [String: Any] = [
             "op": "start",
             "sessionId": sessionID,
@@ -437,6 +441,7 @@ final class AgentRuntimeTransport {
     }
 
     private var runnerScriptURL: URL? {
+        if let runnerOverride { return runnerOverride }
         if let bundled = Bundle.main.url(forResource: "agent-runner", withExtension: "mjs") {
             return bundled
         }
@@ -454,10 +459,7 @@ final class AgentRuntimeTransport {
     }
 
     private func ensureProcess() async throws {
-        lock.lock()
-        let running = process?.isRunning == true
-        lock.unlock()
-        if running { return }
+        if lock.withLock({ process != nil }) { return }
 
         guard let bunURL else { throw AgentRuntimeTransportError.bunMissing }
         guard let runnerScriptURL else { throw AgentRuntimeTransportError.runnerMissing }
@@ -478,43 +480,44 @@ final class AgentRuntimeTransport {
         proc.standardOutput = stdout
         proc.standardError = stderr
 
-        proc.terminationHandler = { [weak self] _ in
-            self?.teardownProcess()
+        proc.terminationHandler = { [weak self] exited in
+            self?.teardownProcess(exited)
         }
 
-        try proc.run()
-
-        lock.lock()
-        process = proc
-        stdinHandle = stdin.fileHandleForWriting
-        lock.unlock()
-
-        let readHandle = stdout.fileHandleForReading
-        let source = DispatchSource.makeReadSource(fileDescriptor: readHandle.fileDescriptor, queue: .global(qos: .userInitiated))
-        source.setEventHandler { [weak self] in
-            let data = readHandle.availableData
-            if data.isEmpty {
-                self?.teardownProcess()
-                return
+        // Publish a single host and its pipes together, even when catalog and
+        // the first turn both start it. Exit callbacks wait for this same lock.
+        let started = try lock.withLock {
+            guard process == nil else { return false }
+            try proc.run()
+            process = proc
+            stdinHandle = stdin.fileHandleForWriting
+            let readHandle = stdout.fileHandleForReading
+            let source = DispatchSource.makeReadSource(fileDescriptor: readHandle.fileDescriptor, queue: .global(qos: .userInitiated))
+            source.setEventHandler { [weak self] in
+                let data = readHandle.availableData
+                if data.isEmpty {
+                    self?.teardownProcess(proc)
+                } else {
+                    self?.consumeStdout(data, from: proc)
+                }
             }
-            self?.consumeStdout(data)
-        }
-        source.setCancelHandler {
-            try? readHandle.close()
-        }
-        source.resume()
+            source.setCancelHandler { try? readHandle.close() }
+            stdoutSource = source
+            source.resume()
 
-        // Surface `[session-registry] adapter error (…): …` from agent-runner.
-        stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            self?.consumeStderr(text)
+            stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                guard !data.isEmpty else {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                if let text = String(data: data, encoding: .utf8) {
+                    self?.consumeStderr(text)
+                }
+            }
+            return true
         }
-
-        lock.lock()
-        stdoutSource = source
-        lock.unlock()
-
+        guard started else { return }
         // Warm ping
         _ = try await request(["op": "ping"])
     }
@@ -522,33 +525,23 @@ final class AgentRuntimeTransport {
     private func consumeStderr(_ text: String) {
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = String(rawLine)
-            // Example: [session-registry] adapter error (t1): claude exited with code 1
-            if let range = line.range(of: "adapter error") {
-                let message = line[range.upperBound...]
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: ": "))
-                lock.lock()
-                lastAdapterError = message.isEmpty ? line : message
-                let hasTurn = turnContinuation != nil
-                lock.unlock()
+            // Only the runner's framed, session-scoped events drive chat state.
+            // stderr arrives on a separate pipe and can lag behind a fallback.
+            if line.contains("adapter error") {
                 DiagnosticLog.shared.warn("AgentRuntime · \(line)")
-                // If a turn is live and the harness is already dead, fail promptly
-                // rather than waiting for an empty turn:end.
-                if hasTurn, message.localizedCaseInsensitiveContains("exited")
-                    || message.localizedCaseInsensitiveContains("not running")
-                    || message.localizedCaseInsensitiveContains("ENOENT") {
-                    failTurn(AgentRuntimeTransportError.turnFailed(
-                        message.isEmpty ? "Agent runtime crashed." : message
-                    ))
-                }
-            } else if line.contains("error") || line.contains("Error") {
+            } else if line.localizedCaseInsensitiveContains("error") {
                 DiagnosticLog.shared.info("AgentRuntime · stderr: \(line)")
             }
         }
     }
 
-    private func teardownProcess() {
+    private func teardownProcess(_ exited: Process) {
         lock.lock()
+        guard process === exited else {
+            lock.unlock()
+            return
+        }
+        lineBuffer.removeAll()
         stdoutSource?.cancel()
         stdoutSource = nil
         try? stdinHandle?.close()
@@ -596,7 +589,6 @@ final class AgentRuntimeTransport {
     // MARK: - Request / response
 
     private func request(_ fields: [String: Any]) async throws -> [String: Any] {
-        try await ensureProcessRunningOnly()
         lock.lock()
         let id = nextRequestID
         nextRequestID += 1
@@ -658,17 +650,12 @@ final class AgentRuntimeTransport {
         shutdown()
     }
 
-    private func ensureProcessRunningOnly() async throws {
+    private func consumeStdout(_ data: Data, from source: Process) {
         lock.lock()
-        let running = process?.isRunning == true
-        lock.unlock()
-        if !running {
-            try await ensureProcess()
+        guard process === source else {
+            lock.unlock()
+            return
         }
-    }
-
-    private func consumeStdout(_ data: Data) {
-        lock.lock()
         lineBuffer.append(data)
         var chunks: [Data] = []
         while let range = lineBuffer.range(of: Data([0x0A])) {
@@ -718,49 +705,46 @@ final class AgentRuntimeTransport {
     private func handleEvent(_ event: [String: Any]) {
         let name = event["event"] as? String ?? ""
 
+        let sessionID = (event["sessionId"] as? String)
+            ?? ((event["session"] as? [String: Any])?["id"] as? String)
+        var notify: (() -> Void)?
+        lock.lock()
+        defer {
+            lock.unlock()
+            notify?()
+        }
+        guard let sessionID, activeSessionID == sessionID else { return }
+
         switch name {
         case "block:start":
             if let block = event["block"] as? [String: Any],
                let type = block["type"] as? String,
                let blockId = block["id"] as? String {
-                lock.lock()
                 blockTypes[blockId] = type
-                lock.unlock()
             }
             if let block = event["block"] as? [String: Any],
                let type = block["type"] as? String,
                type == "action",
                let action = block["action"] as? [String: Any],
                let toolName = action["toolName"] as? String {
-                lock.lock()
                 let cb = onTool
-                lock.unlock()
-                cb?(toolName)
+                notify = { cb?(toolName) }
             }
 
         case "block:delta":
             guard let text = event["text"] as? String, !text.isEmpty else { return }
             let blockId = event["blockId"] as? String
-            lock.lock()
-            let accept = isTextBlock(blockId)
-            if accept {
-                accumulatedText += text
-            }
+            guard isTextBlock(blockId) else { return }
+            accumulatedText += text
             let snapshot = accumulatedText
             let cb = onTextDelta
-            lock.unlock()
-            if accept {
-                cb?(snapshot)
-            }
+            notify = { cb?(snapshot) }
 
         case "block:end":
             // Some adapters only put full text on block:end.
             if let blockId = event["blockId"] as? String {
-                lock.lock()
                 let isText = isTextBlock(blockId)
-                lock.unlock()
                 if isText, let text = event["text"] as? String, !text.isEmpty {
-                    lock.lock()
                     if accumulatedText.isEmpty {
                         accumulatedText = text
                     } else if !accumulatedText.contains(text) {
@@ -768,52 +752,45 @@ final class AgentRuntimeTransport {
                     }
                     let snapshot = accumulatedText
                     let cb = onTextDelta
-                    lock.unlock()
-                    cb?(snapshot)
+                    notify = { cb?(snapshot) }
                 }
             }
             if let block = event["block"] as? [String: Any],
                (block["type"] as? String) == "text",
                let text = block["text"] as? String,
                !text.isEmpty {
-                lock.lock()
                 if accumulatedText.isEmpty || text.count > accumulatedText.count {
                     accumulatedText = text
                 }
                 let snapshot = accumulatedText
                 let cb = onTextDelta
-                lock.unlock()
-                cb?(snapshot)
+                notify = { cb?(snapshot) }
             }
 
         case "block:action:status":
             break
 
         case "turn:end":
-            finishTurn(status: event["status"] as? String)
+            finishTurnLocked(status: event["status"] as? String)
 
         case "turn:error":
             let message = event["message"] as? String ?? "Agent turn error"
-            failTurn(AgentRuntimeTransportError.turnFailed(message))
+            failTurnLocked(AgentRuntimeTransportError.turnFailed(message))
 
         case "session:update":
             if let session = event["session"] as? [String: Any],
                let model = session["model"] as? String,
                !model.isEmpty {
-                lock.lock()
                 activeModel = model
-                lock.unlock()
             }
             if let session = event["session"] as? [String: Any],
                let status = session["status"] as? String,
                status == "error" {
-                lock.lock()
                 if lastAdapterError == nil {
                     lastAdapterError = "Agent session entered error state."
                 }
                 let hasTurn = turnContinuation != nil
                 let err = lastAdapterError
-                lock.unlock()
                 if hasTurn, let err {
                     // Don't fail immediately on every error update — claude often
                     // errors after an empty turn:end. Keep for finishTurn.
@@ -822,15 +799,13 @@ final class AgentRuntimeTransport {
             }
 
         case "session:closed":
-            lock.lock()
             activeSessionID = nil
             activeHarness = nil
             let hasTurn = turnContinuation != nil
             let err = lastAdapterError
-            lock.unlock()
             // Harness died mid-turn without a clean turn:end.
             if hasTurn {
-                failTurn(AgentRuntimeTransportError.turnFailed(
+                failTurnLocked(AgentRuntimeTransportError.turnFailed(
                     err ?? "Agent session closed before a reply."
                 ))
             }
@@ -840,8 +815,7 @@ final class AgentRuntimeTransport {
         }
     }
 
-    private func finishTurn(status: String?) {
-        lock.lock()
+    private func finishTurnLocked(status: String?) {
         let cont = turnContinuation
         turnContinuation = nil
         turnTimeoutWork?.cancel()
@@ -853,7 +827,6 @@ final class AgentRuntimeTransport {
         let adapterError = lastAdapterError
         onTextDelta = nil
         onTool = nil
-        lock.unlock()
 
         guard let cont else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -872,15 +845,20 @@ final class AgentRuntimeTransport {
         }
     }
 
-    private func failTurn(_ error: Error) {
-        lock.lock()
+    private func failTurn(_ error: Error, token: UUID? = nil) {
+        lock.withLock {
+            guard token == nil || token == turnToken else { return }
+            failTurnLocked(error)
+        }
+    }
+
+    private func failTurnLocked(_ error: Error) {
         let cont = turnContinuation
         turnContinuation = nil
         turnTimeoutWork?.cancel()
         turnTimeoutWork = nil
         onTextDelta = nil
         onTool = nil
-        lock.unlock()
         cont?.resume(throwing: error)
     }
 }

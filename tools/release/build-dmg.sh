@@ -123,6 +123,11 @@ fi
 
 bun "$ROOT/bin/build-companion-installer.ts" "$BUNDLE/Contents/Resources/companion-installer.js"
 bun "$ROOT/bin/build-agent-runner.ts" "$BUNDLE/Contents/Resources/agent-runner.mjs"
+verify_runner=(python3 "$ROOT/tools/release/verify-agent-runner.py" "$BUNDLE/Contents/Resources/agent-runner.mjs")
+codex_probe="${LATTICES_VERIFY_CODEX:-$(command -v codex || true)}"
+if [[ -n "$codex_probe" ]]; then verify_runner+=(--codex "$codex_probe"); fi
+"${verify_runner[@]}"
+
 
 # Helper apps (Voice) go in Contents/Helpers, built by their products' own
 # packaging scripts. See bin/embedded-helpers.ts.
